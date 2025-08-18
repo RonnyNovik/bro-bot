@@ -1,0 +1,7 @@
+node_modules
+.env
+
+bro-bot.db
+bro-bot.db-shm
+bro-bot.db-wal
+
