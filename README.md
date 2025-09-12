@@ -11,6 +11,25 @@ A professional Telegram bot for task management and reminders, built with TypeSc
 - **Conversation Memory**: Maintains context across interactions
 - **Easy Webhook Setup**: Automatic webhook configuration with ngrok
 
+### ADR: Tasks V2 (Feature Flagged)
+
+We introduced a feature-flagged v2 flow for tasks and reminders controlled by `FEATURE_TASKS_V2` (default true in development).
+
+Key changes (no schema changes, backward compatible):
+
+- Intent handling behavior preserved; v2 clarifies missing times for reminder-like inputs instead of guessing.
+- Deduplication: new tasks are deduped against existing pending tasks by normalized description. If found, we update instead of duplicating.
+- Job reconciliation: on create/update with due date, we cancel unsent jobs for the task and regenerate reminder jobs based on policy.
+- Reminder policy implemented as deterministic cadences:
+  - Urgent & Important: 2h before, hourly until due, at due; if due >24h away: daily 09:00 until day-of, then hourly day-of.
+  - Important only: every 2 days at 09:00 until due, plus morning-of.
+  - Urgent only: 1h after creation, every 3h until due, plus at due.
+  - Neither: single at due.
+- Messaging standardization: confirmation includes one line mirroring the task and one line stating due time and reminder plan.
+- Scheduler safeguards: skip reminders for non-pending tasks.
+
+Rollback: set `FEATURE_TASKS_V2=false` to restore legacy behavior (single reminder at due, no dedupe/reconciliation, heuristic due-time guessing).
+
 ## Architecture
 
 The codebase follows a clean, modular architecture:

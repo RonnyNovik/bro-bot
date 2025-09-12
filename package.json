@@ -5,8 +5,10 @@
   "private": true,
   "scripts": {
     "dev": "tsx watch src/index.ts",
+    "ngrok": "ngrok http 3000",
     "start": "node --enable-source-maps dist/index.js",
     "build": "tsc -p tsconfig.json",
+    "cleandb": "rm -f bro-bot.db bro-bot.db-shm bro-bot.db-wal",
     "webhook:info": "node dist/utils/webhook-manager.js info",
     "webhook:delete": "node dist/utils/webhook-manager.js delete",
     "webhook:set": "node dist/utils/webhook-manager.js set"
@@ -14,6 +16,7 @@
   "dependencies": {
     "@types/express": "^4.17.21",
     "@types/node": "^20.14.11",
+    "@types/uuid": "^10.0.0",
     "better-sqlite3": "^9.6.0",
     "body-parser": "^1.20.2",
     "chrono-node": "^2.7.6",
@@ -22,8 +25,10 @@
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "grammy": "^1.38.1",
+    "ngrok": "^5.0.0-beta.2",
     "openai": "^4.104.0",
     "telegraf": "^4.16.3",
+    "uuid": "^11.1.0",
     "zod": "^3.23.8"
   },
   "devDependencies": {

@@ -20,3 +20,4 @@ upsertUser.run({
 console.log(`Upserted user ${chatId} with timezone ${ENV.DEFAULT_TZ}`)
 
 
+

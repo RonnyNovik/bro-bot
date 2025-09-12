@@ -1,5 +1,10 @@
 import { Bot } from 'grammy';
 import { ENV } from '../config/environment.js';
+import { getUser, upsertUser } from './database.js';
+import { logEvent } from './logs.js';
+import { getHistory, pushMessage } from './memory.js';
+import { toISOUTC } from '../utils/dates.js';
+import { processUserMessage } from './llm.js';
 export const bot = new Bot(ENV.TELEGRAM_BOT_TOKEN);
 // Initialize the bot
 export async function initializeBot() {
@@ -61,6 +66,47 @@ export async function sendTelegramMessage(chatId, message) {
         catch (fallbackError) {
             console.error('Failed to send fallback message:', fallbackError);
         }
+    }
+}
+export async function handleOnBotMessage(ctx) {
+    const chatId = ctx.message.chat.id.toString();
+    const body = ctx.message.text || '';
+    logEvent({ level: 'info', scope: 'message', message: 'Incoming message', data: { chatId, body } });
+    if (process.env.NODE_ENV !== 'production')
+        console.log('IN', { chatId, body });
+    const nowISO = toISOUTC(new Date());
+    await createNewUserIfNotExists(chatId, nowISO);
+    // Handle /start command specially
+    if (body.trim() === '/start') {
+        const { handleStartupAction } = await import('../handlers/intent.js');
+        await handleStartupAction(chatId);
+        return;
+    }
+    // Append user message to history
+    pushMessage({ userId: chatId, message: { role: 'user', content: body } });
+    try {
+        const history = getHistory(chatId);
+        // Process the user message through the LLM intent system
+        await processUserMessage(body, chatId, history);
+    }
+    catch (e) {
+        logEvent({ level: 'error', scope: 'llm', message: 'LLM error', data: String(e) });
+        console.error('LLM error:', e);
+        await sendTelegramMessage(chatId, 'Sorry, something went wrong. Try again.');
+        return;
+    }
+    // Intent processing is now handled by processUserMessage above
+    // No fallback needed - the LLM will handle all cases
+}
+;
+export async function createNewUserIfNotExists(chatId, nowISO) {
+    const existing = getUser.get(chatId);
+    if (!existing) {
+        upsertUser.run({
+            id: chatId,
+            timezone: ENV.DEFAULT_TZ,
+            lastInteractionAt: nowISO
+        });
     }
 }
 //# sourceMappingURL=telegram.js.map

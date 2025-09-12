@@ -1,10 +1,11 @@
 import OpenAI from 'openai';
-import dayjs from 'dayjs';
 import { ENV } from '../config/environment.js';
-import { parseNaturalToUTCISO } from '../utils/dates.js';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { fileURLToPath } from 'url';
+import { handleBriefUserAction, handleChatAction, handleDbAction, handleListTasksAction, handleRequestInfoAction, handleSchedulerAction, handleStartupAction } from '../handlers/intent.js';
+import { sendTelegramMessage } from './telegram.js';
+import { logEvent } from './logs.js';
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const prompts = JSON.parse(readFileSync(join(__dirname, '../../prompts.json'), 'utf8'));
 let openaiClientSingleton = null;
@@ -16,6 +17,21 @@ function getOpenAI() {
     openaiClientSingleton = new OpenAI({ apiKey: ENV.OPENAI_API_KEY });
     return openaiClientSingleton;
 }
+/**
+ * Ensures the system prompt is always the first message in the array
+ * If no system message exists, it will be added at the beginning
+ */
+function ensureSystemPromptFirst(messages) {
+    // Check if first message is already a system message
+    if (messages.length > 0 && messages[0].role === 'system') {
+        return messages;
+    }
+    // If no system message exists, add a default one
+    return [
+        { role: 'system', content: buildIntentSystemPrompt() },
+        ...messages
+    ];
+}
 export async function chatText(args) {
     if (!ENV.OPENAI_API_KEY)
         return { text: '' };
@@ -23,9 +39,11 @@ export async function chatText(args) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), args.timeoutMs ?? 15000);
     try {
+        // Ensure system prompt is always first
+        const messages = ensureSystemPromptFirst(args.messages);
         const res = await openai.chat.completions.create({
             model: args.model ?? 'gpt-4o-mini',
-            messages: args.messages,
+            messages: messages,
             temperature: args.temperature ?? 0.2,
             max_tokens: args.maxTokens
         }, { signal: controller.signal });
@@ -43,10 +61,12 @@ export async function chatJSON(args) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), args.timeoutMs ?? 15000);
     try {
+        // Ensure system prompt is always first
+        const messages = ensureSystemPromptFirst(args.messages);
         const res = await openai.chat.completions.create({
-            model: args.model ?? 'gpt-4o-mini',
+            model: args.model ?? 'gpt-4o',
             response_format: { type: 'json_object' },
-            messages: args.messages,
+            messages: messages,
             temperature: args.temperature ?? 0.1,
             max_tokens: args.maxTokens
         }, { signal: controller.signal });
@@ -68,8 +88,26 @@ function buildIntentSystemPrompt() {
     const dateTimeRules = system.dateTimeRules.map((rule) => `- ${rule}`).join('\n');
     const schemas = system.schemas.join('\n');
     const rules = system.rules.map((rule) => `- ${rule}`).join('\n');
-    const responseExamples = system.responseExamples.map((ex) => `  for example: "${ex.input}" the response would be "${ex.output}"`).join('\n');
+    const responseStyleGuides = system.responseStyleGuides
+        ? system.responseStyleGuides
+            .filter((ex) => typeof ex === 'object' && ex.input)
+            .map((ex) => {
+            if (ex.styleNote) {
+                return `  "${ex.input}" -> ${ex.styleNote}`;
+            }
+            return `  for example: "${ex.input}" the response would be "${ex.output}"`;
+        }).join('\n')
+        : '';
+    // Add current time context
+    const now = new Date();
+    const currentTime = now.toISOString();
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     return `${system.role}
+
+CURRENT TIME CONTEXT:
+- Current UTC time: ${currentTime}
+- Server timezone: ${timeZone}
+- When calculating future times, use the current time as reference
 
 Goals:
 ${goals}
@@ -82,175 +120,266 @@ ${schemas}
 
 Rules:
 ${rules}
-${responseExamples}
+
+Style Guidelines (create original responses in this style):
+${responseStyleGuides}
 
 Priority policy (JSON). Use this strictly to set urgency and importance:
 ${JSON.stringify(priorityPolicy, null, 2)}`;
 }
-export async function generateIntent(args) {
-    const text = args.message.trim().toLowerCase();
-    if (!ENV.OPENAI_API_KEY) {
-        if (/^help|menu$/.test(text))
-            return { intent: 'noopAction' };
-        if (/^tasks|list|show tasks$/.test(text))
-            return { intent: 'requestInfoAction', payload: { message: "I can't show your tasks without the API key. Try asking me to save a task or set a reminder!" } };
-        // Simple small-talk when not scheduling and no API key
-        if (/^(hi|hello|hey|yo|sup|how are you|what's up)/.test(text)) {
-            return { intent: 'chatAction', payload: { message: "Hey! I'm your task buddy. Tell me what you're up to or ask me to remind you of something." } };
+/**
+ * Processes a user message through the LLM to determine intent and execute appropriate actions
+ * @param message - User's message text
+ * @param chatId - User's chat ID
+ * @param history - Conversation history
+ * @returns Promise<void>
+ */
+export async function processUserMessage(message, chatId, history) {
+    try {
+        // Create messages array with conversation history
+        const messages = [
+            ...history,
+            { role: 'user', content: message }
+        ];
+        // Get intent response from LLM
+        const { object: intentResponse, text } = await chatJSON({
+            messages,
+            temperature: 0.1,
+            maxTokens: 500
+        });
+        // Log raw LLM response for debugging
+        logEvent({
+            level: 'debug',
+            scope: 'llm',
+            message: 'Raw LLM response',
+            data: { chatId, rawResponse: text, parsedResponse: intentResponse }
+        });
+        if (intentResponse) {
+            await handleIntent(intentResponse, chatId, message);
+            logEvent({
+                level: 'info',
+                scope: 'llm',
+                message: 'Intent processed successfully',
+                data: {
+                    intentType: 'toolChain' in intentResponse ? 'toolChain' : intentResponse.intent,
+                    chainLength: 'toolChain' in intentResponse ? intentResponse.toolChain.length : 1,
+                    chatId,
+                    llmResponse: text
+                }
+            });
         }
-        if (text.startsWith('remind') || text.includes('remind me')) {
-            const m = text.match(/remind me to (.+?)(?: (on|at|by) .+)?$/);
-            const description = m?.[1]?.trim() || args.message;
-            const hasDateWord = /(tomorrow|today|on \w+day|at \d|by \d|next \w+)/.test(text);
-            if (!hasDateWord) {
-                return {
-                    intent: 'requestInfoAction',
-                    payload: { message: 'When should I remind you? (e.g., "tomorrow 6pm")' }
-                };
+        else {
+            // Fallback to chat action if no valid intent
+            await handleChatAction({ message: 'I understand you, but I need a bit more clarity to help you properly.' }, chatId, message);
+        }
+    }
+    catch (error) {
+        logEvent({
+            level: 'error',
+            scope: 'llm',
+            message: 'Error processing user message',
+            data: String(error)
+        });
+        await sendTelegramMessage(chatId, 'Sorry, something went wrong. Please try again.');
+    }
+}
+export async function handleIntent(intentResponse, chatId, originalMessage) {
+    // Check if this is a tool chain response
+    if ('toolChain' in intentResponse) {
+        await executeToolChain(intentResponse, chatId, originalMessage);
+        return;
+    }
+    // Handle single intent
+    await executeSingleIntent(intentResponse, chatId, originalMessage);
+}
+/**
+ * Executes a tool chain sequentially with rollback support
+ * @param toolChainResponse - Tool chain response containing array of actions
+ * @param chatId - User's chat ID
+ * @param originalMessage - Original user message
+ */
+async function executeToolChain(toolChainResponse, chatId, originalMessage) {
+    logEvent({
+        level: 'info',
+        scope: 'llm',
+        message: 'Executing tool chain',
+        data: { chatId, chainLength: toolChainResponse.toolChain.length }
+    });
+    const executionContext = {};
+    const rollbackActions = [];
+    try {
+        for (let i = 0; i < toolChainResponse.toolChain.length; i++) {
+            const action = toolChainResponse.toolChain[i];
+            logEvent({
+                level: 'debug',
+                scope: 'llm',
+                message: `Executing tool chain step ${i + 1}/${toolChainResponse.toolChain.length}`,
+                data: { chatId, intent: action.intent, step: i + 1 }
+            });
+            // Execute the action and capture any results for future steps
+            const result = await executeSingleIntentWithContext(action, chatId, originalMessage, executionContext);
+            // Check if the action failed
+            if (result && result.success === false) {
+                throw new Error(`Tool chain step ${i + 1} failed: ${result.message || 'Unknown error'}`);
             }
-            const payload = {
-                id: null,
-                userPhone: args.userPhone,
-                description,
-                urgency: 'low',
-                importance: 'low',
-                dueDate: null,
-                createdAt: args.nowISO,
-                status: 'pending'
-            };
-            return { intent: 'dbAction', payload };
+            // Store results in context for later actions (e.g., taskId from dbAction create)
+            if (result) {
+                executionContext[`step_${i}_result`] = result;
+                if (action.intent === 'dbAction' && result.taskId) {
+                    executionContext.lastCreatedTaskId = result.taskId;
+                    // Add rollback action for created tasks
+                    rollbackActions.push(async () => {
+                        try {
+                            const { deleteTask } = await import('../services/database.js');
+                            deleteTask.run(result.taskId, chatId);
+                            logEvent({
+                                level: 'info',
+                                scope: 'rollback',
+                                message: 'Rolled back task creation',
+                                data: { taskId: result.taskId, chatId }
+                            });
+                        }
+                        catch (rollbackError) {
+                            logEvent({
+                                level: 'error',
+                                scope: 'rollback',
+                                message: 'Failed to rollback task creation',
+                                data: { taskId: result.taskId, chatId, error: String(rollbackError) }
+                            });
+                        }
+                    });
+                }
+                if (action.intent === 'schedulerAction' && result.jobId) {
+                    // Add rollback action for scheduled jobs
+                    const taskIdForRollback = executionContext.lastCreatedTaskId || action.payload.taskId;
+                    rollbackActions.push(async () => {
+                        try {
+                            const { deleteJob } = await import('../services/database.js');
+                            deleteJob.run(result.jobId, taskIdForRollback, chatId);
+                            logEvent({
+                                level: 'info',
+                                scope: 'rollback',
+                                message: 'Rolled back job creation',
+                                data: { jobId: result.jobId, taskId: taskIdForRollback, chatId }
+                            });
+                        }
+                        catch (rollbackError) {
+                            logEvent({
+                                level: 'error',
+                                scope: 'rollback',
+                                message: 'Failed to rollback job creation',
+                                data: { jobId: result.jobId, taskId: taskIdForRollback, chatId, error: String(rollbackError) }
+                            });
+                        }
+                    });
+                }
+            }
         }
-        return { intent: 'chatAction', payload: { message: "Got it! If you'd like, I can also save tasks and reminders. What are you working on?" } };
+        logEvent({
+            level: 'info',
+            scope: 'llm',
+            message: 'Tool chain executed successfully',
+            data: { chatId, totalSteps: toolChainResponse.toolChain.length }
+        });
     }
-    const messages = [
-        { role: 'system', content: buildIntentSystemPrompt() }
-    ];
-    for (const m of args.history ?? [])
-        messages.push(m);
-    messages.push({ role: 'user', content: JSON.stringify({ message: args.message, userPhone: args.userPhone, nowISO: args.nowISO }) });
-    const { object, text: rawText } = await chatJSON({ messages, temperature: 0.2 });
-    // Post-process and sanitize model output to our schema
-    try {
-        const intent = normalizeIntent(object, args);
-        if (intent)
-            return intent;
-        console.warn('LLM normalize failed, raw:', rawText);
-    }
-    catch (e) {
-        console.warn('LLM error normalizing:', e);
-    }
-    // Fall back to small-talk chat if nothing matched
-    return { intent: 'chatAction', payload: { message: "Let's chat! Tell me what you're working on or ask me anything about productivity." } };
-}
-function normalizeIntent(object, ctx) {
-    if (!object || typeof object !== 'object')
-        return null;
-    const intent = String(object.intent || '').trim();
-    if (intent === 'dbAction') {
-        const p = object.payload || {};
-        const urgent = inferUrgent(p, ctx);
-        const important = inferImportant(p, ctx);
-        let description = String(p.description || ctx.message).trim();
-        // Clean up the description by removing time-related phrases and boilerplate
-        description = description
-            .replace(/^\s*(i\s+(need|have|want|got|gotta|should)\s+to\s+|please\s+|can you\s+|could you\s+|remind me to\s+)/i, '')
-            .replace(/\b(tomorrow|today|tonight|next week|next month|this (morning|afternoon|evening|night))\b/gi, '')
-            .replace(/\b(at\s+)?\d{1,2}:\d{2}(\s?(am|pm))?\b/gi, '')
-            .replace(/\b\d{1,2}(am|pm)\b/gi, '')
-            .replace(/\s+/g, ' ')
-            .trim();
-        if (!description) {
-            description = ctx.message
-                .replace(/\b(tomorrow|today|tonight|next week|next month|this (morning|afternoon|evening|night))\b/gi, '')
-                .replace(/\b(at\s+)?\d{1,2}:\d{2}(\s?(am|pm))?\b/gi, '')
-                .replace(/\b\d{1,2}(am|pm)\b/gi, '')
-                .replace(/\s+/g, ' ')
-                .trim();
+    catch (error) {
+        logEvent({
+            level: 'error',
+            scope: 'llm',
+            message: 'Tool chain execution failed, attempting rollback',
+            data: { chatId, error: String(error), rollbackActionsCount: rollbackActions.length }
+        });
+        // Execute rollback actions in reverse order
+        for (let i = rollbackActions.length - 1; i >= 0; i--) {
+            try {
+                await rollbackActions[i]();
+            }
+            catch (rollbackError) {
+                logEvent({
+                    level: 'error',
+                    scope: 'rollback',
+                    message: 'Rollback action failed',
+                    data: { chatId, stepIndex: i, error: String(rollbackError) }
+                });
+            }
         }
-        const dueDateRaw = p.dueDate;
-        const dueDate = normalizeDate(dueDateRaw, ctx);
-        const status = normalizeStatus(p.status);
-        const payload = {
-            id: p.id ?? null,
-            userPhone: ctx.userPhone,
-            description,
-            urgency: urgent ? 'high' : 'low',
-            importance: important ? 'high' : 'low',
-            dueDate,
-            createdAt: ctx.nowISO,
-            status,
-            response: p.response || `Perfect! I've saved your task: ${description}.`
-        };
-        return { intent: 'dbAction', payload };
+        // Send error message to user
+        await sendTelegramMessage(chatId, 'Sorry, something went wrong while processing your request. Any partial changes have been rolled back. Please try again.');
+        throw error;
     }
-    if (intent === 'schedulerAction') {
-        const p = object.payload || {};
-        const runAt = normalizeDate(p.runAt, ctx);
-        if (!runAt)
-            return null;
-        const payload = {
-            id: p.id,
-            taskId: Number(p.taskId),
-            userPhone: ctx.userPhone,
-            runAt,
-            sentAt: null,
-            response: p.response || `Okay! I'll remind you ${dayjs(runAt).format('HH:mm DD/MM/YYYY')}.`
-        };
-        return { intent: 'schedulerAction', payload };
-    }
-    if (intent === 'requestInfoAction') {
-        const msg = String(object.payload?.message || 'Can you provide more details?').trim();
-        return { intent: 'requestInfoAction', payload: { message: msg } };
-    }
-    if (intent === 'chatAction') {
-        const msg = String(object.payload?.message || '').trim();
-        if (!msg)
-            return { intent: 'chatAction', payload: { message: "I'm here! How can I help today?" } };
-        return { intent: 'chatAction', payload: { message: msg } };
-    }
-    if (intent === 'listTasksAction') {
-        const msg = String(object.payload?.message || 'Here are your tasks:').trim();
-        return { intent: 'listTasksAction', payload: { message: msg } };
-    }
-    if (intent === 'noopAction')
-        return { intent: 'noopAction' };
-    return null;
 }
-function inferUrgent(p, ctx) {
-    const text = `${p.description ?? ''} ${ctx.message}`.toLowerCase();
-    const hasKeyword = /\b(rent|bill|payment|deadline|due|overdue|asap|urgent|now|immediately|electricity|gas|water|internet|phone|insurance)\b/.test(text);
-    const due = p.dueDate ?? tryParse(ctx.message);
-    if (hasKeyword)
-        return true;
-    if (due) {
-        const diffMs = dayjs(due).diff(dayjs(ctx.nowISO));
-        if (diffMs <= 24 * 60 * 60 * 1000)
-            return true;
-    }
-    return false;
+/**
+ * Executes a single intent action
+ * @param intentResponse - Single intent response
+ * @param chatId - User's chat ID
+ * @param originalMessage - Original user message
+ */
+async function executeSingleIntent(intentResponse, chatId, originalMessage) {
+    return await executeSingleIntentWithContext(intentResponse, chatId, originalMessage, {});
 }
-function inferImportant(p, ctx) {
-    const text = `${p.description ?? ''} ${ctx.message}`.toLowerCase();
-    return /\b(rent|tax|invoice|bill|payment|deadline|submission|exam|doctor|dentist|meeting|client|flight|train|electricity|gas|water|internet|phone|insurance|mortgage|credit|loan)\b/.test(text);
-}
-function normalizeStatus(s) {
-    const v = String(s || '').toLowerCase();
-    return v === 'completed' || v === 'cancelled' ? v : 'pending';
-}
-function normalizeDate(value, ctx) {
-    if (!value)
-        return tryParse(ctx.message);
-    const str = String(value);
-    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(.\d+)?Z$/.test(str))
-        return str;
-    return tryParse(str);
-}
-function tryParse(s) {
-    try {
-        return parseNaturalToUTCISO(s, ENV.DEFAULT_TZ);
-    }
-    catch {
-        return null;
+/**
+ * Executes a single intent action with execution context
+ * @param intentResponse - Single intent response
+ * @param chatId - User's chat ID
+ * @param originalMessage - Original user message
+ * @param context - Execution context from previous steps
+ */
+async function executeSingleIntentWithContext(intentResponse, chatId, originalMessage, context = {}) {
+    switch (intentResponse.intent) {
+        case 'briefUserAction':
+            const briefResponse = await handleBriefUserAction({ chatId, message: originalMessage });
+            await sendTelegramMessage(chatId, briefResponse);
+            return { response: briefResponse };
+        case 'dbAction':
+            // Inject context data if available (e.g., taskId from previous steps)
+            const dbPayload = { ...intentResponse.payload };
+            if (!dbPayload.taskId && context.lastCreatedTaskId && (dbPayload.action === 'update' || dbPayload.action === 'delete')) {
+                dbPayload.taskId = context.lastCreatedTaskId;
+            }
+            const dbResult = await handleDbAction(dbPayload, chatId);
+            return dbResult;
+        case 'schedulerAction':
+            // Inject taskId and userId from context if not provided
+            const schedulerPayload = { ...intentResponse.payload };
+            if (!schedulerPayload.taskId && context.lastCreatedTaskId) {
+                schedulerPayload.taskId = context.lastCreatedTaskId;
+            }
+            if (!schedulerPayload.userId) {
+                schedulerPayload.userId = chatId;
+            }
+            // Validate that taskId exists
+            if (!schedulerPayload.taskId) {
+                logEvent({
+                    level: 'error',
+                    scope: 'llm',
+                    message: 'schedulerAction requires taskId but none was provided or found in context',
+                    data: { chatId, payload: schedulerPayload, contextKeys: Object.keys(context) }
+                });
+                // Provide helpful guidance based on the situation
+                await sendTelegramMessage(chatId, 'I need either:\n' +
+                    '• A task ID if you want to add a reminder to an existing task, or\n' +
+                    '• To create a new task first if this is for something new\n\n' +
+                    'Please tell me what you want to be reminded about and when.');
+                return { success: false, message: 'Cannot schedule reminder: no task ID available. Need existing task ID or task creation first.' };
+            }
+            const schedulerResult = await handleSchedulerAction(schedulerPayload);
+            return schedulerResult;
+        case 'listTasksAction':
+            const listResponse = await handleListTasksAction({ chatId });
+            await sendTelegramMessage(chatId, listResponse);
+            return { response: listResponse };
+        case 'startupAction':
+            await handleStartupAction(chatId);
+            return { success: true };
+        case 'requestInfoAction':
+            await handleRequestInfoAction(intentResponse.payload, chatId);
+            return { success: true };
+        case 'chatAction':
+            await handleChatAction(intentResponse.payload, chatId, originalMessage);
+            return { success: true };
+        default:
+            await handleChatAction({ message: originalMessage ?? '' }, chatId, originalMessage);
+            return { success: true };
     }
 }
 //# sourceMappingURL=llm.js.map
