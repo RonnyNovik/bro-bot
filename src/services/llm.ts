@@ -5,7 +5,7 @@ import { ChatArgs, ChatJSONArgs, IntentResponse, SingleIntentResponse, ToolChain
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { fileURLToPath } from 'url'
-import { handleBriefUserAction, handleChatAction, handleDbAction, handleListTasksAction, handleRequestInfoAction, handleSchedulerAction, handleStartupAction } from '../handlers/intent.js'
+import { handleBriefUserAction, handleChatAction, handleDbAction, handleListTasksAction, handleRequestInfoAction, handleSchedulerAction, handleStartupAction } from '../handlers/index.js'
 import { sendTelegramMessage } from './telegram.js'
 import { logEvent } from './logs.js'
 
@@ -259,8 +259,8 @@ async function executeToolChain(toolChainResponse: ToolChainResponse, chatId: st
           // Add rollback action for created tasks
           rollbackActions.push(async () => {
             try {
-              const { deleteTask } = await import('../services/database.js')
-              deleteTask.run(result.taskId, chatId)
+              const { deleteTaskById } = await import('../services/database.js')
+              deleteTaskById(result.taskId, chatId)
               logEvent({
                 level: 'info',
                 scope: 'rollback',
@@ -283,8 +283,8 @@ async function executeToolChain(toolChainResponse: ToolChainResponse, chatId: st
           const taskIdForRollback = executionContext.lastCreatedTaskId || action.payload.taskId
           rollbackActions.push(async () => {
             try {
-              const { deleteJob } = await import('../services/database.js')
-              deleteJob.run(result.jobId, taskIdForRollback, chatId)
+              const { deleteReminderJob } = await import('../services/database.js')
+              deleteReminderJob(result.jobId, taskIdForRollback, chatId)
               logEvent({
                 level: 'info',
                 scope: 'rollback',
@@ -369,47 +369,18 @@ async function executeSingleIntentWithContext(
       await sendTelegramMessage(chatId, briefResponse)
       return { response: briefResponse }
 
-    case 'dbAction':
-      // Inject context data if available (e.g., taskId from previous steps)
-      const dbPayload = { ...intentResponse.payload }
-      if (!dbPayload.taskId && context.lastCreatedTaskId && (dbPayload.action === 'update' || dbPayload.action === 'delete')) {
-        dbPayload.taskId = context.lastCreatedTaskId
-      }
-      const dbResult = await handleDbAction(dbPayload, chatId)
+    case 'dbAction': {
+      const dbResult = await handleDbAction(intentResponse.payload, chatId)
       return dbResult
+    }
 
-    case 'schedulerAction':
-      // Inject taskId and userId from context if not provided
-      const schedulerPayload = { ...intentResponse.payload }
-      if (!schedulerPayload.taskId && context.lastCreatedTaskId) {
-        schedulerPayload.taskId = context.lastCreatedTaskId
-      }
-      if (!schedulerPayload.userId) {
-        schedulerPayload.userId = chatId
-      }
-
-      // Validate that taskId exists
-      if (!schedulerPayload.taskId) {
-        logEvent({
-          level: 'error',
-          scope: 'llm',
-          message: 'schedulerAction requires taskId but none was provided or found in context',
-          data: { chatId, payload: schedulerPayload, contextKeys: Object.keys(context) }
-        })
-
-        // Provide helpful guidance based on the situation
-        await sendTelegramMessage(chatId,
-          'I need either:\n' +
-          '• A task ID if you want to add a reminder to an existing task, or\n' +
-          '• To create a new task first if this is for something new\n\n' +
-          'Please tell me what you want to be reminded about and when.'
-        )
-
-        return { success: false, message: 'Cannot schedule reminder: no task ID available. Need existing task ID or task creation first.' }
-      }
-
+    case 'schedulerAction': {
+      const schedulerPayload = { ...intentResponse.payload, userId: intentResponse.payload.userId ?? chatId }
+      if (!schedulerPayload.taskId && context.lastCreatedTaskId) schedulerPayload.taskId = context.lastCreatedTaskId
       const schedulerResult = await handleSchedulerAction(schedulerPayload)
-      return schedulerResult
+      await sendTelegramMessage(chatId, schedulerResult.message)
+      return { success: schedulerResult.success, jobId: schedulerResult.jobId, message: schedulerResult.message }
+    }
 
     case 'listTasksAction':
       const listResponse = await handleListTasksAction({ chatId })

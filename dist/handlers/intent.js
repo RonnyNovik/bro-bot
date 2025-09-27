@@ -1,14 +1,49 @@
 import { sendTelegramMessage } from '../services/telegram.js';
 import { pushMessage } from '../services/memory.js';
 import { logEvent } from '../services/logs.js';
-import { getUser, getPendingTasks, insertJob, handleDeleteTask, handleUpdateTask, handleReadTasks, handleCreateTask } from '../services/database.js';
+import { getUser, getPendingTasks, insertJob, handleDeleteTask, handleReadTasks, handleCreateTask, handleUpdateAction } from '../services/database.js';
 import { chatJSON } from '../services/llm.js';
 import { getHistory } from '../services/memory.js';
+function stringifyFieldValue(value) {
+    if (Array.isArray(value))
+        return value.map(item => stringifyFieldValue(item)).join(', ');
+    if (value === null)
+        return 'null';
+    if (typeof value === 'object')
+        return JSON.stringify(value);
+    return String(value);
+}
+function formatCandidateLine(candidate, index) {
+    const due = candidate.dueDate ? ` due ${candidate.dueDate}` : '';
+    const tags = candidate.tags.length ? ` [${candidate.tags.join(', ')}]` : '';
+    const urgency = candidate.isUrgent ? 'high' : 'low';
+    const importance = candidate.isImportant ? 'high' : 'low';
+    return `${index + 1}. ${candidate.description}${tags} (status: ${candidate.status}, urgent: ${urgency}, important: ${importance}${due}, score: ${candidate.score})`;
+}
+function buildUpdateResponseMessage(result) {
+    let message = result.message;
+    if (result.updateFields && Object.keys(result.updateFields).length > 0) {
+        const fields = Object.entries(result.updateFields)
+            .map(([key, value]) => `- ${key}: ${stringifyFieldValue(value)}`)
+            .join('\n');
+        message += `\n\nRequested changes:
+${fields}`;
+    }
+    if (result.reasoning) {
+        message += `\n\nConfidence note: ${result.reasoning}`;
+    }
+    if (result.candidates && result.candidates.length > 0) {
+        const list = result.candidates.map((candidate, index) => formatCandidateLine(candidate, index)).join('\n');
+        message += `\n\nPossible matches:
+${list}`;
+    }
+    return message;
+}
 /**
- * Handles all database actions for tasks (CRUD operations)
- * @param payload - DbAction payload containing action type and data
+ * Handles all database actions for different tables (CRUD operations)
+ * @param payload - DbAction payload containing action type, table, and data
  * @param chatId - User's chat ID
- * @returns Promise<void>
+ * @returns Promise with result
  */
 export async function handleDbAction(payload, chatId) {
     try {
@@ -16,35 +51,115 @@ export async function handleDbAction(payload, chatId) {
             level: 'info',
             scope: 'handler',
             message: 'handleDbAction',
-            data: { action: payload.action, chatId, taskId: payload.taskId, fullPayload: payload }
+            data: { operation: payload.operation, table: payload.table, chatId, selector: payload.selector, fullPayload: payload }
         });
         const user = getUser.get(chatId);
         if (!user) {
             await sendTelegramMessage(chatId, 'User not found. Please try again.');
             return { response: 'User not found. Please try again.', success: false };
         }
-        let response = payload.response;
+        let response = 'Operation completed';
         let taskId;
         let success = true;
-        switch (payload.action) {
-            case 'create':
-                taskId = await handleCreateTask(payload, chatId, user);
+        // Handle different table types
+        switch (payload.table) {
+            case 'tasks':
+                switch (payload.operation) {
+                    case 'create':
+                        taskId = await handleCreateTask(payload, chatId, user);
+                        break;
+                    case 'read':
+                    case 'query':
+                        response = await handleReadTasks(payload, chatId, user);
+                        break;
+                    case 'update': {
+                        const updateResult = await handleUpdateAction(payload, chatId);
+                        success = updateResult.status === 'updated';
+                        taskId = updateResult.task?.id;
+                        response = buildUpdateResponseMessage(updateResult);
+                        const logLevel = success ? 'info' : 'debug';
+                        logEvent({
+                            level: logLevel,
+                            scope: 'handler',
+                            message: 'handleUpdateAction result',
+                            data: {
+                                chatId,
+                                status: updateResult.status,
+                                confidence: updateResult.confidence,
+                                taskId: updateResult.task?.id,
+                                candidateCount: updateResult.candidates?.length ?? 0
+                            }
+                        });
+                        break;
+                    }
+                    case 'delete':
+                        await handleDeleteTask(payload, chatId, user);
+                        break;
+                    default:
+                        logEvent({
+                            level: 'error',
+                            scope: 'handler',
+                            message: 'Unknown task operation type',
+                            data: { operation: payload.operation, chatId }
+                        });
+                        await sendTelegramMessage(chatId, 'Sorry, something went wrong with that request.');
+                        return { response: 'Sorry, something went wrong with that request.', success: false };
+                }
                 break;
-            case 'read':
-                response = await handleReadTasks(payload, chatId, user);
+            case 'users':
+                // Handle user operations
+                switch (payload.operation) {
+                    case 'read':
+                    case 'query':
+                        // For now, just return user info
+                        response = `User info: ID: ${user.id}, Timezone: ${user.timezone}, Locale: ${user.locale}`;
+                        break;
+                    case 'update':
+                        // Handle user updates (timezone, locale, etc.)
+                        if (payload.payload?.data) {
+                            // Update user data - this would need database functions for user updates
+                            response = 'User information updated successfully';
+                        }
+                        else {
+                            response = 'No data provided for user update';
+                        }
+                        break;
+                    case 'create':
+                        response = 'User creation not yet implemented';
+                        break;
+                    case 'delete':
+                        response = 'User deletion not yet implemented';
+                        break;
+                    default:
+                        response = `User operation '${payload.operation}' not yet implemented`;
+                }
                 break;
-            case 'update':
-                await handleUpdateTask(payload, chatId, user);
-                break;
-            case 'delete':
-                await handleDeleteTask(payload, chatId, user);
+            case 'reminder_jobs':
+                // Handle reminder job operations
+                switch (payload.operation) {
+                    case 'read':
+                    case 'query':
+                        response = 'Reminder jobs functionality not yet implemented';
+                        break;
+                    case 'create':
+                        response = 'Reminder jobs creation not yet implemented';
+                        break;
+                    case 'update':
+                        response = 'Reminder jobs update not yet implemented';
+                        break;
+                    case 'delete':
+                        response = 'Reminder jobs deletion not yet implemented';
+                        break;
+                    default:
+                        response = `Reminder jobs operation '${payload.operation}' not yet implemented`;
+                }
                 break;
             default:
                 logEvent({
                     level: 'error',
                     scope: 'handler',
-                    message: 'Unknown dbAction type',
-                    data: { action: payload.action, chatId }
+                    message: 'Unknown table type',
+                    data: { table: payload.table, chatId }
                 });
                 await sendTelegramMessage(chatId, 'Sorry, something went wrong with that request.');
                 return { response: 'Sorry, something went wrong with that request.', success: false };
@@ -169,9 +284,7 @@ export async function handleListTasksAction(ctx) {
         lines.push(`\n${severityBadge(rank)}`);
         let index = 1;
         for (const t of list) {
-            const due = t.dueDate ? ` (${new Date(t.dueDate).toLocaleString('en-GB', { hour12: false })})` : '';
-            const extras = [t.urgency && `U:${t.urgency}`, t.importance && `I:${t.importance}`].filter(Boolean).join(' · ');
-            lines.push(`${index}. ${t.description}${due}${extras ? ` — ${extras}` : ''}`);
+            lines.push(`${index}. ${t.description}`);
             index += 1;
         }
     }

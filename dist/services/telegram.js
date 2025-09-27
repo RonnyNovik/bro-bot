@@ -1,8 +1,8 @@
 import { Bot } from 'grammy';
 import { ENV } from '../config/environment.js';
-import { getUser, upsertUser } from './database.js';
 import { logEvent } from './logs.js';
 import { getHistory, pushMessage } from './memory.js';
+import { upsertUser, findUserById } from './database.js';
 import { toISOUTC } from '../utils/dates.js';
 import { processUserMessage } from './llm.js';
 export const bot = new Bot(ENV.TELEGRAM_BOT_TOKEN);
@@ -54,14 +54,26 @@ export async function deleteWebhook() {
     }
 }
 export async function sendTelegramMessage(chatId, message) {
+    const rawMessage = typeof message === 'string' ? message : '';
+    const trimmedMessage = rawMessage.trim();
+    const fallbackMessage = 'Sorry, I am not sure how to respond right now. Please try again.';
+    const outbound = trimmedMessage ? rawMessage : fallbackMessage;
+    if (!trimmedMessage) {
+        logEvent({
+            level: 'info',
+            scope: 'telegram',
+            message: 'Attempted to send empty Telegram message, using fallback',
+            data: { chatId }
+        });
+    }
     try {
-        await bot.api.sendMessage(chatId, message, { parse_mode: 'Markdown' });
+        await bot.api.sendMessage(chatId, outbound, { parse_mode: 'Markdown' });
     }
     catch (error) {
         console.error('Failed to send Telegram message:', error);
         // Fallback without markdown if markdown parsing fails
         try {
-            await bot.api.sendMessage(chatId, message);
+            await bot.api.sendMessage(chatId, outbound);
         }
         catch (fallbackError) {
             console.error('Failed to send fallback message:', fallbackError);
@@ -78,7 +90,7 @@ export async function handleOnBotMessage(ctx) {
     await createNewUserIfNotExists(chatId, nowISO);
     // Handle /start command specially
     if (body.trim() === '/start') {
-        const { handleStartupAction } = await import('../handlers/intent.js');
+        const { handleStartupAction } = await import('../handlers/index.js');
         await handleStartupAction(chatId);
         return;
     }
@@ -100,13 +112,19 @@ export async function handleOnBotMessage(ctx) {
 }
 ;
 export async function createNewUserIfNotExists(chatId, nowISO) {
-    const existing = getUser.get(chatId);
-    if (!existing) {
-        upsertUser.run({
+    try {
+        const existing = findUserById(chatId);
+        if (existing) {
+            return;
+        }
+        upsertUser({
             id: chatId,
-            timezone: ENV.DEFAULT_TZ,
-            lastInteractionAt: nowISO
+            timezone: ENV.DEFAULT_TZ
         });
+        logEvent({ level: 'info', scope: 'telegram', message: 'Created new user record', data: { chatId, nowISO } });
+    }
+    catch (error) {
+        logEvent({ level: 'error', scope: 'telegram', message: 'Failed to create user record', data: { chatId, error: String(error) } });
     }
 }
 //# sourceMappingURL=telegram.js.map

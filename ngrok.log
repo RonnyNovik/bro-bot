@@ -1,0 +1,16 @@
+{"lvl":"info","msg":"no configuration paths supplied","t":"2025-09-25T20:43:27.8611326+03:00"}
+{"lvl":"info","msg":"using configuration at default config path","path":"C:\\Users\\rnovi\\AppData\\Local/ngrok/ngrok.yml","t":"2025-09-25T20:43:27.8863936+03:00"}
+{"err":"\u003cnil\u003e","lvl":"info","msg":"open config file","path":"C:\\Users\\rnovi\\AppData\\Local\\ngrok\\ngrok.yml","t":"2025-09-25T20:43:27.8993816+03:00"}
+{"addr":"127.0.0.1:4040","allow_hosts":null,"lvl":"info","msg":"starting web service","obj":"web","t":"2025-09-25T20:43:27.9328573+03:00"}
+{"lvl":"info","msg":"client session established","obj":"tunnels.session","t":"2025-09-25T20:43:28.2576665+03:00"}
+{"lvl":"info","msg":"tunnel session started","obj":"tunnels.session","t":"2025-09-25T20:43:28.2596645+03:00"}
+{"addr":"http://localhost:3000","lvl":"info","msg":"started tunnel","name":"command_line","obj":"tunnels","t":"2025-09-25T20:43:28.3277784+03:00","url":"https://da4d028ba8e0.ngrok-free.app"}
+{"lvl":"info","msg":"update available","obj":"updater","t":"2025-09-25T20:43:28.704718+03:00"}
+{"lvl":"info","msg":"received remote stop","obj":"tunnels.session","t":"2025-09-25T21:10:26.8263897+03:00"}
+{"err":"reconnecting session closed","id":"d45682eb1cbf","lvl":"info","msg":"accept failed","obj":"csess","t":"2025-09-25T21:10:26.826902+03:00"}
+{"clientid":"69b69da133c38f606005c977ff6819b3","lvl":"info","msg":"failed to accept connection: Listener closed","obj":"tunnels.session","t":"2025-09-25T21:10:26.826902+03:00"}
+{"acceptErr":"failed to accept connection: Listener closed","lvl":"warn","msg":"Stopping forwarder","name":"command_line","t":"2025-09-25T21:10:26.8274765+03:00"}
+{"lvl":"info","msg":"no more state changes","obj":"tunnels.session","t":"2025-09-25T21:10:26.826902+03:00"}
+{"lvl":"info","msg":"received stop request","obj":"app","stopReq":{},"t":"2025-09-25T21:10:26.8279893+03:00"}
+{"err":"failed to start tunnel: session closed","lvl":"warn","msg":"Error restarting forwarder","name":"command_line","t":"2025-09-25T21:10:26.8279893+03:00"}
+{"err":"\u003cnil\u003e","lvl":"info","msg":"session closing","obj":"tunnels.session","t":"2025-09-25T21:10:26.8285408+03:00"}

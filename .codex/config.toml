@@ -1,0 +1,19 @@
+
+[[mcp_servers]]
+name = "filesystem"
+display_name = "Filesystem"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/filesystem"]
+
+[[mcp_servers]]
+name = "git"
+display_name = "Git"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/git"]
+
+[[mcp_servers]]
+name = "python"
+display_name = "Python REPL"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/python"]
+

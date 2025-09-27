@@ -1,0 +1,1 @@
+{"version":3,"file":"schema.js","sourceRoot":"","sources":["../../../src/services/database/schema.ts"],"names":[],"mappings":"AAAA,OAAO,EAAE,EAAE,EAAE,MAAM,aAAa,CAAA;AAEhC,MAAM,UAAU,GAAG;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;CA+BlB,CAAA;AAED,MAAM,UAAU,oBAAoB;IAClC,EAAE,CAAC,IAAI,CAAC,UAAU,CAAC,CAAA;AACrB,CAAC;AAED,oBAAoB,EAAE,CAAA"}

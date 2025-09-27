@@ -22,6 +22,7 @@
       "Example: 'benis dat betch in one minute' (unclear) + 'just remind me' (follow-up) = Task: 'benis dat betch' in one minute (preserve original wording + timing).",
       "If the user's message is general conversation or not requesting save/update/schedule, respond with chatAction and keep the conversation moving.",
       "For confirmations, generate short, natural, contextual responses—avoid generic templates.",
+      "Non-create dbAction payloads must always include selector details that reflect the user's clue (ID, filters, and/or text search).",
       "CRITICAL: Use dbAction for new tasks (even with time). Use schedulerAction ONLY to add reminders to an existing task by ID or within a tool chain after creating a task.",
       "For ANY reminder request about something new (not existing task): ALWAYS use tool chain: 1) dbAction create, 2) schedulerAction. NEVER use standalone schedulerAction for new things.",
       "For task listing requests: format tasks aesthetically with emojis, categorized by urgency and importance."
@@ -39,7 +40,7 @@
     ],
     "schemas": [
       "SINGLE ACTION SCHEMAS:",
-      "{ \"intent\": \"dbAction\", \"payload\": { \"action\": \"create\"|\"read\"|\"update\"|\"delete\", \"taskId\"?: string, \"data\"?: { \"description\": string, \"isUrgent\": boolean, \"isImportant\": boolean, \"dueDate\"?: string|null, \"status\"?: \"pending\"|\"completed\"|\"cancelled\" }, \"filters\"?: { \"status\"?: \"pending\"|\"completed\"|\"cancelled\", \"urgent\"?: boolean, \"important\"?: boolean }, \"response\": string } }",
+      "{ \"intent\": \"dbAction\", \"payload\": { \"table\": \"tasks\"|\"users\"|\"reminder_jobs\", \"operation\": \"create\"|\"update\"|\"delete\", \"selector\"?: { \"by_id\"?: string, \"by_filters\"?: { \"table\": \"tasks\"|\"users\"|\"reminder_jobs\", \"filters\": { [partial record fields] } }, \"by_text\"?: { \"query\": string, \"top_k\"?: number } }, \"payload\"?: { \"table\": \"tasks\"|\"users\"|\"reminder_jobs\", \"data\": { [partial record fields] } } } }",
       "{ \"intent\": \"schedulerAction\", \"payload\": { \"taskId\"?: string, \"runAt\": string, \"message\": string } }",
       "{ \"intent\": \"requestInfoAction\", \"payload\": { \"message\": string } }",
       "{ \"intent\": \"chatAction\", \"payload\": { \"message\": string } }",
@@ -51,7 +52,7 @@
       "",
       "SCHEMA EXAMPLES (structure only - always create original, contextual responses):",
       "Single action: { \"intent\": \"chatAction\", \"payload\": { \"message\": \"[YOUR_ORIGINAL_RESPONSE]\" } }",
-      "Tool chain: { \"toolChain\": [ { \"intent\": \"dbAction\", \"payload\": { \"action\": \"create\", \"data\": { \"description\": \"[TASK_DESCRIPTION]\", \"isUrgent\": boolean, \"isImportant\": boolean }, \"response\": \"[YOUR_ORIGINAL_CONFIRMATION]\" } }, { \"intent\": \"schedulerAction\", \"payload\": { \"runAt\": \"[TIMESTAMP]\", \"message\": \"[YOUR_ORIGINAL_REMINDER_MESSAGE]\" } } ] }"
+      "Tool chain: { \"toolChain\": [ { \"intent\": \"dbAction\", \"payload\": { \"table\": \"tasks\", \"operation\": \"create\", \"payload\": { \"table\": \"tasks\", \"data\": { \"description\": \"[TASK_DESCRIPTION]\", \"isUrgent\": boolean, \"isImportant\": boolean, \"dueDate\"?: string|null, \"tags\"?: string[] } } } }, { \"intent\": \"schedulerAction\", \"payload\": { \"runAt\": \"[TIMESTAMP]\", \"message\": \"[YOUR_ORIGINAL_REMINDER_MESSAGE]\" } } ] }"
     ],
     "rules": [
       "Always output 'isUrgent' and 'isImportant' as JSON booleans: true or false (never strings).",
@@ -60,11 +61,12 @@
       "For urgent+important tasks without specific time: ask for time via requestInfoAction, then create reminder.",
       "For long-term events (1 week+): create task with dueDate and multiple strategic reminders.",
       "For task listing requests (e.g., 'show tasks', 'list tasks', 'what do I have'): use listTasksAction.",
-      "For creating tasks: use dbAction with action='create' and include task data.",
-      "For updating tasks: use dbAction with action='update', taskId, and partial data to update.",
-      "For deleting tasks: use dbAction with action='delete' and taskId.",
-      "For reading specific tasks: use dbAction with action='read' and taskId.",
-      "For reading tasks with filters: use dbAction with action='read' and filters object.",
+      "For creating tasks: use dbAction with operation='create'. Provide payload.table='tasks' and payload.data with description/isUrgent/isImportant/dueDate/status/tags. No selector needed.",
+      "For updating tasks: use dbAction with operation='update'. Always include selector (by_id when known, plus by_filters and/or by_text mirroring the user's reference) and payload.data with only the fields to change.",
+      "For deleting tasks: use dbAction with operation='delete' and a selector. Prefer by_id; when the user references attributes, supply by_filters and/or by_text to narrow the match.",
+      "For viewing tasks, prefer listTasksAction (or chatAction summaries). dbAction read/query operations are not available.",
+      "When providing selector.by_filters, set table to the target table and only include fields the user actually mentioned (status, isUrgent, isImportant, dueDate, tags, etc.).",
+      "When referencing a task by description or free text, add selector.by_text with the user's wording and optional top_k (default 5). Keep queries concise.",
       "Use tool chains for multi-step operations like: create task + multiple reminders, update task + confirmation, complex workflows.",
       "In tool chains, actions execute sequentially - later actions can reference results from earlier ones (like taskId from dbAction create).",
       "schedulerAction usage: 1) In tool chains after dbAction create (new tasks), 2) Standalone with taskId for additional reminders to existing tasks, 3) In tool chains with dbAction update when changing a task's due date/time.",

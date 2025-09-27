@@ -1,4 +1,4 @@
-import { dueJobs, markJobSent, getTask, getUser, updateTask } from './database.js'
+import { findDueReminderJobs, markReminderJobSent, findTaskById, findUserById, type ReminderJobRow } from './database.js'
 import { sendTelegramMessage } from './telegram.js'
 import { toISOUTC, formatForUser } from '../utils/dates.js'
 
@@ -7,70 +7,27 @@ let processingJobs = false
 
 export function startScheduler(): void {
   if (schedulerStarted) {
-    console.log('⚠️ Scheduler already started, ignoring duplicate call')
+    console.log('Scheduler already started, ignoring duplicate call')
     return
   }
   schedulerStarted = true
-  console.log('🚀 Starting scheduler (every 1s at :00)...')
+  console.log('Starting scheduler (every 1s)...')
 
   setInterval(async () => {
-    // Prevent concurrent execution
     if (processingJobs) {
-      console.log('⏳ Scheduler already processing, skipping this cycle')
+      console.log('Scheduler already processing, skipping this cycle')
       return
     }
     processingJobs = true
     try {
-      const jobs = dueJobs.all() as any[]
+      const jobs = findDueReminderJobs()
 
       if (jobs.length > 0) {
-        console.log(`📋 Processing ${jobs.length} due jobs:`, jobs.map(j => ({ id: j.id, taskId: j.taskId.substring(0, 8) })))
+        console.log(`Processing ${jobs.length} due jobs`, jobs.map(job => ({ id: job.id, taskId: job.taskId.slice(0, 8) })))
       }
 
       for (const job of jobs) {
-        const recipientId = job.userId ?? job.userPhone
-        const user = getUser.get(recipientId) as any
-        const tz = user?.timezone || 'UTC'
-        const task = getTask.get(job.taskId, recipientId) as any
-
-        // Skip sending reminders for tasks not pending (defensive, in case external edits changed status)
-        if (task && String(task.status).toLowerCase() !== 'pending') {
-          markJobSent.run({ id: job.id, sentAt: toISOUTC(new Date()) })
-          continue
-        }
-
-        // Use the pre-generated message stored in the job
-        let message = job.message || ''
-
-        // Add missed task handling if needed
-        const nowISO = toISOUTC(new Date())
-        const isMissed = !!(task?.dueDate && new Date(nowISO) > new Date(task.dueDate) && Math.abs(new Date(task.dueDate).getTime() - new Date(job.runAt).getTime()) < 60_000)
-
-        if (isMissed) {
-          message += ' Want to reschedule, mark complete, or cancel?'
-        }
-
-        // Fallback message if somehow no message was stored
-        if (!message) {
-          const timeToShow = task?.dueDate || job.runAt
-          const when = timeToShow ? ` at ${formatForUser(timeToShow, tz)}` : ''
-          const title = task?.description ? `: ${task.description}` : ''
-          message = isMissed
-            ? `⏰ We missed this one${title}${when}. Want to reschedule, mark complete, or cancel?`
-            : `⏰ Reminder${title}${when}.`
-        }
-
-        // Mark as sent immediately to prevent race conditions
-        const sentAt = toISOUTC(new Date())
-        markJobSent.run({ id: job.id, sentAt })
-
-        console.log(`📤 Sending reminder for job ${job.id} (task ${job.taskId.substring(0, 8)}): "${message.substring(0, 50)}..."`)
-        sendTelegramMessage(recipientId, message)
-          .catch((error) => {
-            console.error('Failed to send reminder:', error)
-            // Note: We don't revert sentAt on failure to avoid potential loops
-            // The job will remain marked as sent even if message delivery failed
-          })
+        await processJob(job)
       }
     } catch (error) {
       console.error('Scheduler error:', error)
@@ -80,4 +37,41 @@ export function startScheduler(): void {
   }, 1000)
 }
 
-// Note: scheduleReminderJob function removed - using database polling scheduler only
+async function processJob(job: ReminderJobRow): Promise<void> {
+  const recipientId = job.userId
+  const user = findUserById(recipientId)
+  const timezone = user?.timezone || 'UTC'
+  const task = findTaskById(job.taskId, recipientId)
+
+  if (task && String(task.status).toLowerCase() !== 'pending') {
+    markReminderJobSent(job.id, toISOUTC(new Date()))
+    return
+  }
+
+  let message = job.message || ''
+  const nowISO = toISOUTC(new Date())
+  const isMissed = !!(task?.dueDate && new Date(nowISO) > new Date(task.dueDate) && Math.abs(new Date(task.dueDate).getTime() - new Date(job.runAt).getTime()) < 60_000)
+
+  if (isMissed) {
+    message += message.endsWith('.') ? ' Want to reschedule, mark complete, or cancel?' : ' Want to reschedule, mark complete, or cancel?'
+  }
+
+  if (!message) {
+    const timeToShow = task?.dueDate || job.runAt
+    const when = timeToShow ? ` at ${formatForUser(timeToShow, timezone)}` : ''
+    const title = task?.description ? `: ${task.description}` : ''
+    message = isMissed
+      ? `We missed this one${title}${when}. Want to reschedule, mark complete, or cancel?`
+      : `Reminder${title}${when}.`
+  }
+
+  const sentAt = toISOUTC(new Date())
+  markReminderJobSent(job.id, sentAt)
+
+  console.log(`Sending reminder for job ${job.id} (task ${job.taskId.slice(0, 8)}): "${message.slice(0, 50)}..."`)
+  try {
+    await sendTelegramMessage(recipientId, message)
+  } catch (error) {
+    console.error('Failed to send reminder:', error)
+  }
+}
